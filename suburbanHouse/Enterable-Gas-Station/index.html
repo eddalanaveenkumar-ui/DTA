@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gas Station Test Harness</title>
+<style>
+  body{margin:0;overflow:hidden;font:14px sans-serif}
+  #ui{position:fixed;top:10px;left:10px;background:#000a;color:#fff;padding:10px 14px;border-radius:8px}
+  #dot{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px;border-radius:50%;background:#fff}
+  #hint{position:fixed;left:50%;top:56%;transform:translateX(-50%);color:#fff;text-shadow:0 0 4px #000}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="ui">
+  Click to play · WASD move · Shift run · E door · F pick up/drop · Click throw · V aerial view<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="13"> <span id="clock"></span>
+</div>
+<div id="dot"></div><div id="hint"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './createBuilding.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 2000);
+
+const hemi = new THREE.HemisphereLight('#cfe4ff', '#6b6355', 0.8);
+const sun = new THREE.DirectionalLight('#fff1d6', 2.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -40, right: 40, top: 40, bottom: -40, far: 200 });
+sun.shadow.bias = -0.0002; sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(600, 600),
+  new THREE.MeshStandardMaterial({ color: '#66794a', roughness: 1 }));
+ground.rotation.x = -Math.PI / 2; ground.position.y = -0.21; ground.receiveShadow = true;
+scene.add(ground);
+
+const station = createBuilding(scene);
+
+// ---------- time of day ----------
+const tod = document.querySelector('#tod');
+function applyTime() {
+  const h = +tod.value, a = (h - 6) / 12 * Math.PI;
+  const day = Math.max(0, Math.sin(a));
+  sun.position.set(Math.cos(a) * 60, Math.max(Math.sin(a), 0.05) * 70, 35);
+  sun.intensity = 2.6 * Math.min(1, day * 2);
+  hemi.intensity = 0.12 + 0.8 * day;
+  scene.environmentIntensity = 0.2 + 0.8 * day; // used by r163+
+  renderer.toneMappingExposure = 0.85 + (1 - day) * 0.2;
+  scene.background.set('#0a1020').lerp(new THREE.Color('#a9cdee'), Math.min(1, day * 1.8));
+  station.setTimeOfDay(h);
+  document.querySelector('#clock').textContent =
+    `${String(Math.floor(h)).padStart(2, '0')}:${String(Math.floor(h % 1 * 60)).padStart(2, '0')}`;
+}
+tod.addEventListener('input', applyTime); applyTime();
+
+// ---------- player ----------
+const controls = new PointerLockControls(camera, document.body);
+renderer.domElement.addEventListener('click', () => { if (!controls.isLocked) controls.lock(); });
+const feet = new THREE.Vector3(1.2, 0.02, 16);
+let vy = 0, aerial = false, held = null;
+const keys = {}, loose = new Map();
+camera.position.set(feet.x, 1.7, feet.z);
+
+const ray = new THREE.Raycaster(), center = new THREE.Vector2();
+const down = new THREE.Vector3(0, -1, 0), floorRay = new THREE.Raycaster();
+const body = new THREE.Box3();
+
+function blocked(x, y, z) {
+  body.min.set(x - 0.28, y + 0.36, z - 0.28);
+  body.max.set(x + 0.28, y + 1.75, z + 0.28);
+  return station.colliders.some(c => c.intersectsBox(body));
+}
+function floorAt(p, lift) {
+  floorRay.set(new THREE.Vector3(p.x, p.y + lift, p.z), down);
+  return floorRay.intersectObjects(station.walkables, false)[0]?.point.y ?? -0.21;
+}
+function target() {
+  ray.setFromCamera(center, camera); ray.far = 3.5;
+  for (const hit of ray.intersectObject(station.group, true)) {
+    let o = hit.object;
+    while (o) {
+      if (o.userData.interactive === 'door') return { door: o.userData.door };
+      if (o.userData.pickable) return { prop: o };
+      o = o.parent;
+    }
+    if (!hit.object.material.transparent) return null; // solid surface blocks view
+  }
+  return null;
+}
+function release(speed) {
+  const v = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(speed);
+  held.position.copy(camera.position).addScaledVector(v.clone().normalize(), 0.6);
+  held.position.y -= 0.3;
+  loose.set(held, v); held = null;
+}
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyV') aerial = !aerial;
+  if (e.code === 'KeyE') target()?.door?.toggle();
+  if (e.code === 'KeyF') {
+    if (held) release(1);
+    else {
+      const p = target()?.prop;
+      if (p) { held = p; loose.delete(p); scene.attach(p); }
+    }
+  }
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('mousedown', () => { if (controls.isLocked && held) release(10); });
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clock = new THREE.Clock(), savedQ = new THREE.Quaternion();
+let wasAerial = false;
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  station.update(dt);
+
+  if (aerial) {
+    if (!wasAerial) savedQ.copy(camera.quaternion);
+    camera.position.set(34, 34, 42); camera.lookAt(-1, 0, -3);
+  } else {
+    if (wasAerial) camera.quaternion.copy(savedQ);
+    const f = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    const r = new THREE.Vector3(-f.z, 0, f.x);
+    const move = new THREE.Vector3()
+      .addScaledVector(f, (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0))
+      .addScaledVector(r, (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0));
+    if (move.lengthSq()) move.normalize().multiplyScalar((keys.ShiftLeft ? 7 : 3.5) * dt);
+    if (!blocked(feet.x + move.x, feet.y, feet.z)) feet.x += move.x;
+    if (!blocked(feet.x, feet.y, feet.z + move.z)) feet.z += move.z;
+
+    const gy = floorAt(feet, 0.45);
+    vy -= 18 * dt; feet.y += vy * dt;
+    if (feet.y <= gy || (vy < 0 && feet.y - gy < 0.25)) { feet.y = gy; vy = 0; }
+    camera.position.set(feet.x, feet.y + 1.68, feet.z);
+  }
+  wasAerial = aerial;
+
+  if (held) {
+    const fwd = camera.getWorldDirection(new THREE.Vector3());
+    held.position.copy(camera.position).addScaledVector(fwd, 1.2);
+    held.position.y -= 0.45;
+  }
+  for (const [obj, v] of loose) {
+    v.y -= 9.8 * dt;
+    const next = obj.position.clone().addScaledVector(v, dt);
+    const probe = next.clone(); probe.y += 0.15;
+    if (station.colliders.some(c => c.containsPoint(probe))) { v.x *= -0.3; v.z *= -0.3; }
+    else { obj.position.x = next.x; obj.position.z = next.z; }
+    obj.position.y += v.y * dt;
+    const gy = floorAt(obj.position, 0.5);
+    if (obj.position.y <= gy) {
+      obj.position.y = gy;
+      v.y = Math.abs(v.y) > 2 ? -v.y * 0.25 : 0;
+      v.x *= 0.8; v.z *= 0.8;
+      if (v.lengthSq() < 0.05) loose.delete(obj);
+    }
+  }
+
+  const t = controls.isLocked && !held ? target() : null;
+  document.querySelector('#hint').textContent =
+    t?.door ? `[E] ${t.door.open ? 'Close' : 'Open'} door` : t?.prop ? `[F] Pick up ${t.prop.name}` : '';
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

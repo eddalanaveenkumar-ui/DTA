@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Coastal Cottage</title>
+<style>
+  body { margin:0; overflow:hidden; font:13px system-ui, sans-serif; color:#fff; }
+  #ui { position:fixed; top:10px; left:10px; background:#0009; padding:10px 14px; border-radius:8px; }
+  #dot { position:fixed; left:50%; top:50%; width:5px; height:5px; margin:-3px; border-radius:50%; background:#fff; }
+  #hint { position:fixed; left:50%; top:56%; transform:translateX(-50%); text-shadow:0 1px 3px #000; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="ui">
+  Click to walk · WASD move · Shift run · E door · F pick up / drop · Click throw · Esc release<br>
+  Time of day <input id="tod" type="range" min="0" max="24" step="0.1" value="14"> <span id="clock">14.0h</span>
+</div>
+<div id="dot"></div><div id="hint"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { createBuilding } from './coastalCottage.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+const camera = new THREE.PerspectiveCamera(68, innerWidth / innerHeight, 0.05, 600);
+camera.position.set(-4, 1.65, 15);
+camera.lookAt(0, 3, 0);
+
+const hemi = new THREE.HemisphereLight(0xcfe6ff, 0x8a7a60, 1);
+const sun = new THREE.DirectionalLight(0xfff0da, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -18, right: 18, top: 18, bottom: -18, far: 90 });
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const house = createBuilding(scene);
+
+const slider = document.getElementById('tod');
+function setTime(h) {
+  const a = (h - 6) / 12 * Math.PI;
+  const day = THREE.MathUtils.smoothstep(Math.sin(a), -0.1, 0.4);
+  sun.position.set(Math.cos(a) * 25, Math.max(Math.sin(a), 0.05) * 30, 20);
+  sun.intensity = 3 * day;
+  hemi.intensity = 0.15 + 1.0 * day;
+  scene.background.set('#0a1020').lerp(new THREE.Color('#bcd9ef'), day);
+  house.setTimeOfDay(h);
+  document.getElementById('clock').textContent = `${h.toFixed(1)}h`;
+}
+slider.oninput = () => setTime(+slider.value);
+setTime(14);
+
+const controls = new PointerLockControls(camera, renderer.domElement);
+const keys = {};
+let held = null;
+
+const down = new THREE.Raycaster();
+const DOWN = new THREE.Vector3(0, -1, 0);
+function floorAt(x, y, z) {
+  down.set(new THREE.Vector3(x, y, z), DOWN);
+  const hit = down.intersectObjects(house.walkables, false)[0];
+  return hit ? hit.point.y : 0;
+}
+
+const body = new THREE.Box3();
+function blocked(x, feet, z, r = 0.27, lo = 0.35, hi = 1.75) {
+  body.min.set(x - r, feet + lo, z - r);
+  body.max.set(x + r, feet + hi, z + r);
+  return house.colliders.some(b => b.intersectsBox(body));
+}
+
+function pickUpOrDrop() {
+  if (held) { release(new THREE.Vector3()); return; }
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera({ x: 0, y: 0 }, camera);
+  ray.far = 2.6;
+  const hit = ray.intersectObjects(house.pickables, true)[0];
+  if (!hit) return;
+  let o = hit.object;
+  while (o && !o.userData.pickable) o = o.parent;
+  held = o;
+  held.userData.velocity = null;
+}
+
+function release(velocity) {
+  held.userData.velocity = velocity;
+  held = null;
+}
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyE') house.interact(camera);
+  if (e.code === 'KeyF') pickUpOrDrop();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+renderer.domElement.addEventListener('mousedown', () => {
+  if (!controls.isLocked) controls.lock();
+  else if (held) release(camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(8));
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+let feet = 0, vy = 0;
+const clock = new THREE.Clock();
+const fwd = new THREE.Vector3(), right = new THREE.Vector3(), move = new THREE.Vector3();
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  house.update(dt);
+
+  if (controls.isLocked) {
+    camera.getWorldDirection(fwd).setY(0).normalize();
+    right.crossVectors(fwd, camera.up);
+    move.set(0, 0, 0);
+    if (keys.KeyW) move.add(fwd);
+    if (keys.KeyS) move.sub(fwd);
+    if (keys.KeyD) move.add(right);
+    if (keys.KeyA) move.sub(right);
+    move.normalize().multiplyScalar((keys.ShiftLeft ? 4.5 : 2.4) * dt);
+
+    const p = camera.position;
+    if (!blocked(p.x + move.x, feet, p.z)) p.x += move.x;
+    if (!blocked(p.x, feet, p.z + move.z)) p.z += move.z;
+
+    const ground = floorAt(p.x, feet + 0.5, p.z);
+    vy -= 14 * dt;
+    feet += vy * dt;
+    if (feet <= ground || (vy < 0 && feet - ground < 0.25)) { feet = ground; vy = 0; }
+    p.y = feet + 1.65;
+  }
+
+  if (held) {
+    const target = camera.localToWorld(new THREE.Vector3(0.25, -0.45, -1.0));
+    held.position.copy(house.group.worldToLocal(target));
+  }
+  for (const o of house.pickables) {
+    const v = o.userData.velocity;
+    if (!v) continue;
+    v.y -= 12 * dt;
+    const w = house.group.localToWorld(o.position.clone());
+    const nx = w.x + v.x * dt, nz = w.z + v.z * dt;
+    if (blocked(nx, w.y, nz, 0.12, 0.05, 0.3)) { v.x *= -0.3; v.z *= -0.3; }
+    else { w.x = nx; w.z = nz; }
+    const floor = floorAt(w.x, w.y + 0.3, w.z);
+    w.y += v.y * dt;
+    if (w.y <= floor) { w.y = floor; o.userData.velocity = null; }
+    o.position.copy(house.group.worldToLocal(w));
+  }
+
+  const door = house.lookedAtDoor(camera);
+  document.getElementById('hint').textContent = door ? `E: ${door.open ? 'close' : 'open'} ${door.name}` : '';
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

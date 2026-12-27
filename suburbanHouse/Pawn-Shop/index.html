@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pawn & Antiques preview</title>
+<style>
+  body{margin:0;overflow:hidden;font:13px system-ui;color:#fff}
+  #ui{position:fixed;top:10px;left:10px;background:#000a;padding:10px;border-radius:6px}
+  #dot{position:fixed;left:50%;top:50%;width:5px;height:5px;margin:-2px;background:#fff;border-radius:50%}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  Click to walk · WASD · Shift run · <b>E</b> door · <b>F</b> pick up/drop · Click throw · Esc release<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="14"> (also [ and ])
+</div>
+<div id="dot"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './building.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 2000);
+camera.position.set(4, 1.65, 17);
+camera.lookAt(-1, 4, 0);
+
+const hemi = new THREE.HemisphereLight(0xbfd8ff, 0x6b5a48, 0.8);
+const sun = new THREE.DirectionalLight(0xfff0dc, 2.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -22, right: 22, top: 22, bottom: -22, far: 90 });
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: 0x66705a, roughness: 1 }));
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.13;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const building = createBuilding(scene);
+
+const slider = document.getElementById('tod');
+function setTime(h) {
+  const a = (h - 6) / 12 * Math.PI, day = THREE.MathUtils.smoothstep(Math.sin(a), -0.1, 0.4);
+  sun.position.set(Math.cos(a) * 30, Math.max(Math.sin(a), 0.05) * 35, 22);
+  sun.intensity = 2.6 * day;
+  hemi.intensity = 0.08 + 0.7 * day;
+  renderer.toneMappingExposure = 0.45 + 0.5 * day;
+  scene.background = new THREE.Color(0x070b18).lerp(new THREE.Color(0x9fc4e8), day);
+  building.setTimeOfDay(h);
+}
+slider.oninput = () => setTime(+slider.value);
+setTime(14);
+
+const controls = new PointerLockControls(camera, renderer.domElement);
+const keys = {}, ray = new THREE.Raycaster(), down = new THREE.Vector3(0, -1, 0);
+const feet = new THREE.Vector3(4, 0, 17);
+let vy = 0, held = null;
+const thrown = [];
+
+const lookRay = () => { ray.setFromCamera(new THREE.Vector2(), camera); ray.far = 3; return ray; };
+
+renderer.domElement.addEventListener('click', () => {
+  if (!controls.isLocked) return controls.lock();
+  if (held) release(9);
+});
+function release(speed) {
+  building.group.attach(held);
+  const v = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(speed);
+  thrown.push({ o: held, v });
+  held = null;
+}
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyE') building.interact(lookRay());
+  if (e.code === 'KeyF') {
+    if (held) return release(0.5);
+    const hit = lookRay().intersectObjects(building.pickables, false)[0];
+    if (hit) {
+      held = hit.object;
+      const i = thrown.findIndex(t => t.o === held);
+      if (i >= 0) thrown.splice(i, 1);
+      camera.add(held);
+      held.position.set(0.3, -0.45, -0.9);
+      held.rotation.set(0, 0, 0);
+    }
+  }
+  if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+    slider.value = +slider.value + (e.code === 'BracketLeft' ? -0.5 : 0.5);
+    setTime(+slider.value);
+  }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+scene.add(camera);
+
+const body = new THREE.Box3();
+function blocked(p) {
+  body.min.set(p.x - 0.28, p.y + 0.35, p.z - 0.28);
+  body.max.set(p.x + 0.28, p.y + 1.75, p.z + 0.28);
+  return building.colliders.some(c => c.intersectsBox(body));
+}
+function floorBelow(p, lift) {
+  ray.set(new THREE.Vector3(p.x, p.y + lift, p.z), down);
+  ray.far = 30;
+  return ray.intersectObjects(building.walkables, false)[0]?.point.y ?? -0.13;
+}
+function move(dt) {
+  const f = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+  const r = new THREE.Vector3(-f.z, 0, f.x);
+  const dir = f.multiplyScalar((keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0))
+    .addScaledVector(r, (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0));
+  dir.normalize().multiplyScalar((keys.ShiftLeft ? 5 : 2.8) * dt);
+  for (const axis of ['x', 'z']) {
+    const next = feet.clone();
+    next[axis] += dir[axis];
+    if (!blocked(next)) feet.copy(next);
+  }
+  const floor = floorBelow(feet, 0.55);
+  vy -= 9.8 * dt;
+  feet.y += vy * dt;
+  if (feet.y <= floor + 0.03) { feet.y = floor; vy = 0; }
+  camera.position.set(feet.x, feet.y + 1.65, feet.z);
+}
+function physics(dt) {
+  for (let i = thrown.length - 1; i >= 0; i--) {
+    const { o, v } = thrown[i];
+    v.y -= 9.8 * dt;
+    const next = o.position.clone().addScaledVector(v, dt);
+    const probe = next.clone().setY(next.y + 0.1);
+    if (building.colliders.some(c => c.containsPoint(probe))) { v.x *= -0.25; v.z *= -0.25; next.x = o.position.x; next.z = o.position.z; }
+    const floor = floorBelow(o.position, 0.2);
+    if (next.y <= floor) { next.y = floor; thrown.splice(i, 1); }
+    o.position.copy(next);
+  }
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.033);
+  building.update(dt);
+  if (controls.isLocked) { move(dt); physics(dt); }
+  renderer.render(scene, camera);
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

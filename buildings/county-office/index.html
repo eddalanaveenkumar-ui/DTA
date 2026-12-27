@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Sheriff's Office Preview</title>
+<style>
+  body{margin:0;overflow:hidden;font:13px sans-serif}
+  #ui{position:fixed;top:10px;left:10px;background:#000a;color:#fff;padding:10px;border-radius:6px}
+  #x{position:fixed;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:2px}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="ui">
+  Click to walk · WASD · Shift run · <b>E</b> door · <b>F</b> pick/drop · <b>Click</b> throw · <b>B</b> beacons<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="13">
+</div>
+<div id="x"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './sheriffOffice.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 2000);
+camera.position.set(9, 1.7, 24);
+camera.lookAt(0, 4, 0);
+
+const hemi = new THREE.HemisphereLight(0xbfd8ff, 0x6b604c, 0.7);
+const sun = new THREE.DirectionalLight(0xfff0dc, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -28, right: 28, top: 28, bottom: -28, far: 120 });
+sun.shadow.bias = -0.0003; sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const building = createBuilding(scene);
+
+// Environment map strength follows time of day
+const envMats = new Set();
+building.group.traverse(o => { if (o.material?.isMeshStandardMaterial) envMats.add(o.material); });
+
+function setTime(h) {
+  building.setTimeOfDay(h);
+  const a = (h - 6) / 12 * Math.PI, up = Math.max(0, Math.sin(a));
+  sun.position.set(Math.cos(a) * 40, Math.max(2, up * 45), 25);
+  sun.intensity = 3 * up;
+  hemi.intensity = 0.08 + 0.6 * up;
+  envMats.forEach(m => m.envMapIntensity = 0.08 + 0.45 * up);
+  scene.background.setHex(0x060a16).lerp(new THREE.Color(0xaecbe6), Math.min(1, up * 1.6));
+}
+document.getElementById('tod').oninput = e => setTime(+e.target.value);
+setTime(13);
+
+// ---------- first-person controller ----------
+const controls = new PointerLockControls(camera, document.body);
+const keys = {}, feet = new THREE.Vector3(9, 0, 24);
+let vy = 0, held = null, beacons = false;
+const flying = [];
+const ray = new THREE.Raycaster(), DOWN = new THREE.Vector3(0, -1, 0);
+const body = new THREE.Box3();
+
+const blocked = (x, z) => {
+  body.min.set(x - 0.28, feet.y + 0.35, z - 0.28);
+  body.max.set(x + 0.28, feet.y + 1.75, z + 0.28);
+  return building.colliders.some(c => c.intersectsBox(body));
+};
+const groundAt = (x, y, z) => {
+  ray.set(new THREE.Vector3(x, y, z), DOWN); ray.far = 100;
+  return ray.intersectObjects(building.walkables, false)[0]?.point.y ?? 0;
+};
+
+renderer.domElement.addEventListener('click', () => {
+  if (!controls.isLocked) return controls.lock();
+  if (!held) return;
+  const v = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(9);
+  flying.push({ o: held, v }); held = null;
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyE') building.interact(camera);
+  if (e.code === 'KeyB') building.setBeacons(beacons = !beacons);
+  if (e.code === 'KeyF') {
+    if (held) { flying.push({ o: held, v: new THREE.Vector3() }); held = null; return; }
+    ray.setFromCamera(new THREE.Vector2(), camera); ray.far = 3;
+    const hit = ray.intersectObject(building.group, true).find(h => !h.object.userData.walkable);
+    let o = hit?.object;
+    while (o && !o.userData.pickable) o = o.parent;
+    if (o) { held = o; scene.attach(o); }
+  }
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clock = new THREE.Clock();
+const fwd = new THREE.Vector3(), side = new THREE.Vector3(), move = new THREE.Vector3();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  camera.getWorldDirection(fwd).setY(0).normalize();
+  side.crossVectors(fwd, camera.up);
+  move.set(0, 0, 0)
+    .addScaledVector(fwd, (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0))
+    .addScaledVector(side, (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0))
+    .normalize().multiplyScalar((keys.ShiftLeft ? 6 : 3) * dt);
+
+  if (controls.isLocked) {
+    if (!blocked(feet.x + move.x, feet.z)) feet.x += move.x;
+    if (!blocked(feet.x, feet.z + move.z)) feet.z += move.z;
+    const g = groundAt(feet.x, feet.y + 0.6, feet.z);
+    vy -= 14 * dt; feet.y += vy * dt;
+    if (feet.y <= g || (vy <= 0 && feet.y - g < 0.25)) { feet.y = g; vy = 0; }
+    camera.position.set(feet.x, feet.y + 1.65, feet.z);
+  }
+
+  if (held) {
+    held.position.copy(camera.position)
+      .addScaledVector(camera.getWorldDirection(fwd), 1.3).y -= 0.35;
+  }
+  for (let i = flying.length - 1; i >= 0; i--) {
+    const f = flying[i], p = f.o.position;
+    f.v.y -= 12 * dt;
+    const next = p.clone().addScaledVector(f.v, dt);
+    const probe = new THREE.Box3().setFromCenterAndSize(
+      next.clone().setY(next.y + 0.25), new THREE.Vector3(0.3, 0.3, 0.3));
+    if (building.colliders.some(c => c.intersectsBox(probe))) { f.v.x = f.v.z = 0; next.x = p.x; next.z = p.z; }
+    const g = groundAt(next.x, p.y + 0.3, next.z);
+    p.copy(next);
+    if (p.y <= g) { p.y = g; flying.splice(i, 1); }
+  }
+
+  building.update(dt, camera);
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

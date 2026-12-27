@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Suburban House Preview</title>
+<style>
+  body{margin:0;overflow:hidden;font:13px system-ui;color:#fff}
+  #hud{position:fixed;left:10px;top:10px;background:#000a;padding:10px;border-radius:6px;line-height:1.6}
+  #dot{position:fixed;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:2px}
+  #tip{position:fixed;left:50%;top:56%;transform:translateX(-50%);text-shadow:0 0 4px #000}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="hud">
+  Click = walk · WASD · Shift = run · <b>E</b> door · <b>F</b> pick up/drop · Click = throw<br>
+  <b>V</b> reference-photo view · <b>[ ]</b> time<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="14">
+</div>
+<div id="dot"></div><div id="tip"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './suburbanHouse.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 2000);
+
+const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x6b5f48, 1);
+const sun = new THREE.DirectionalLight(0xfff0dc, 2.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20, far: 90 });
+sun.shadow.bias = -0.0002; sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const house = createBuilding(scene);
+
+const controls = new PointerLockControls(camera, document.body);
+let feet = 0, vy = 0, flying = false, held = null;
+const spawn = () => { flying = false; feet = 0; camera.position.set(0, 1.65, 9); camera.lookAt(-0.5, 2, 0); camera.fov = 70; camera.updateProjectionMatrix(); };
+const photoView = () => { flying = true; camera.position.set(-8.5, 5.6, 27); camera.lookAt(0, 3.4, 2); camera.fov = 35; camera.updateProjectionMatrix(); };
+photoView();
+
+const slider = document.getElementById('tod');
+function applyTime(h) {
+  const a = (h - 6) / 12 * Math.PI, day = THREE.MathUtils.clamp(Math.sin(a) * 2.5, 0, 1);
+  sun.position.set(-Math.cos(a) * 25, Math.max(Math.sin(a), 0.05) * 30, 20);
+  sun.intensity = 2.6 * day;
+  hemi.intensity = 0.12 + 0.8 * day;
+  scene.environmentIntensity = 0.1 + 0.45 * day;       // used by r163+
+  renderer.toneMappingExposure = 0.75 + 0.2 * day;
+  scene.background.set(0x070b16).lerp(new THREE.Color(0xb7d3ea), day);
+  house.setTimeOfDay(h);
+}
+slider.oninput = () => applyTime(+slider.value);
+applyTime(14);
+
+const keys = {}, throwing = [];
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyE') house.interact(camera);
+  if (e.code === 'KeyV') photoView();
+  if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+    slider.value = +slider.value + (e.code === 'BracketLeft' ? -0.5 : 0.5); applyTime(+slider.value);
+  }
+  if (e.code === 'KeyF') held ? release(0) : pick();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('mousedown', e => {
+  if (e.target.id === 'tod') return;
+  if (!controls.isLocked) { if (flying) spawn(); controls.lock(); }
+  else if (held) release(9);
+});
+
+const ray = new THREE.Raycaster();
+function pick() {
+  ray.setFromCamera(new THREE.Vector2(), camera); ray.far = 2.4;
+  let o = ray.intersectObject(house.group, true)[0]?.object;
+  while (o && !o.userData.pickable) o = o.parent;
+  if (!o) return;
+  held = o;
+  const i = throwing.findIndex(t => t.o === o); if (i >= 0) throwing.splice(i, 1);
+  scene.attach(o);
+}
+function release(speed) {
+  const v = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(speed);
+  throwing.push({ o: held, v }); held = null;
+}
+const down = new THREE.Vector3(0, -1, 0);
+function groundAt(p, fromY) {
+  ray.set(new THREE.Vector3(p.x, fromY, p.z), down); ray.far = 20;
+  return ray.intersectObjects(house.walkables, false)[0]?.point.y ?? 0;
+}
+const body = new THREE.Box3(), R = 0.26;
+function blocked(x, z) {
+  body.min.set(x - R, feet + 0.36, z - R); body.max.set(x + R, feet + 1.75, z + R);
+  return house.colliders.some(c => c.intersectsBox(body));
+}
+
+const clock = new THREE.Clock(), tip = document.getElementById('tip');
+let tipTimer = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  house.update(dt);
+  if (controls.isLocked && !flying) {
+    const f = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    const r = new THREE.Vector3(-f.z, 0, f.x);
+    const move = f.multiplyScalar((keys.KeyW | 0) - (keys.KeyS | 0)).add(r.multiplyScalar((keys.KeyD | 0) - (keys.KeyA | 0)));
+    if (move.lengthSq()) move.normalize().multiplyScalar((keys.ShiftLeft ? 5 : 2.6) * dt);
+    const p = camera.position;
+    if (!blocked(p.x + move.x, p.z)) p.x += move.x;
+    if (!blocked(p.x, p.z + move.z)) p.z += move.z;
+    const g = groundAt(p, feet + 0.5);
+    if (feet > g + 0.02) { vy -= 9.8 * dt; feet = Math.max(g, feet + vy * dt); }
+    else { feet = THREE.MathUtils.damp(feet, g, 18, dt); vy = 0; }
+    p.y = feet + 1.65;
+  }
+  if (held) {
+    held.position.copy(camera.position).add(camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(1.1));
+    held.position.y -= 0.35;
+  }
+  for (let i = throwing.length - 1; i >= 0; i--) {
+    const t = throwing[i], p = t.o.position, prev = p.clone();
+    t.v.y -= 9.8 * dt;
+    p.addScaledVector(t.v, dt);
+    const probe = new THREE.Box3().setFromCenterAndSize(p.clone().setY(p.y + 0.25), new THREE.Vector3(0.25, 0.25, 0.25));
+    if (house.colliders.some(c => c.intersectsBox(probe))) { p.x = prev.x; p.z = prev.z; t.v.x *= -0.25; t.v.z *= -0.25; }
+    const g = groundAt(p, prev.y + 0.15);
+    if (p.y <= g && t.v.y < 0) { p.y = g; throwing.splice(i, 1); }
+  }
+  if ((tipTimer += dt) > 0.15) {
+    tipTimer = 0;
+    tip.textContent = controls.isLocked && house.getTargetDoor(camera) ? 'E : open / close' : '';
+  }
+  renderer.render(scene, camera);
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

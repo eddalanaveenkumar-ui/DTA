@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Strip Mall Preview</title>
+<style>
+  body{margin:0;overflow:hidden;font:13px system-ui;color:#fff}
+  #ui{position:fixed;top:10px;left:10px;background:#000a;padding:10px;border-radius:8px;line-height:1.6}
+  #dot{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px;background:#fff;border-radius:50%}
+  #tip{position:fixed;left:50%;top:56%;transform:translateX(-50%);text-shadow:0 0 4px #000}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <b>Click scene to play</b><br>
+  WASD move · Shift run · E door · F pick/drop · Click throw<br>
+  R reference view · V fly (Space/C) · [ ] time<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="13"> <span id="clk"></span>
+</div>
+<div id="dot"></div><div id="tip"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './stripmall/createBuilding.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.08, 1500);
+const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x6b5d4a, 1);
+const sun = new THREE.DirectionalLight(0xfff0d8, 2.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -55, right: 55, top: 55, bottom: -55, far: 200 });
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const mall = createBuilding(scene);
+
+/* time of day */
+const slider = document.getElementById('tod');
+// scene.environment also has to dim at night: scale envMapIntensity on every material
+const envMats = new Map();
+scene.traverse(o => { if (o.material?.isMeshStandardMaterial) envMats.set(o.material, o.material.envMapIntensity); });
+function setTime(h) {
+  const elev = Math.sin((h - 6) / 12 * Math.PI), day = Math.max(0, elev);
+  sun.position.set(Math.cos((h - 6) / 12 * Math.PI) * 60, Math.max(elev, 0.05) * 70, 35);
+  sun.intensity = day * 2.6;
+  hemi.intensity = 0.12 + day * 0.8;
+  envMats.forEach((base, m) => (m.envMapIntensity = base * (0.06 + day * 0.4)));
+  scene.background.set(0x070b16).lerp(new THREE.Color(0xa9cdee), Math.min(1, day * 1.8));
+  document.getElementById('clk').textContent = `${String(Math.floor(h)).padStart(2, '0')}:${String(Math.floor(h % 1 * 60)).padStart(2, '0')}`;
+  mall.setTimeOfDay(h);
+}
+slider.oninput = () => setTime(+slider.value);
+setTime(13);
+
+/* controls */
+const controls = new PointerLockControls(camera, document.body);
+renderer.domElement.onclick = () => controls.lock();
+const keys = {}, feet = new THREE.Vector3(-24.5, 0.12, 10);
+let fly = false, held = null, vy = 0;
+const flying = [];
+function referenceView() {
+  fly = true;
+  feet.set(-48, 26, 46);
+  camera.position.copy(feet);
+  camera.lookAt(0, 0, 8);
+}
+camera.position.set(feet.x, feet.y + 1.65, feet.z);
+camera.lookAt(-24.5, 1.7, 0);
+
+const ray = new THREE.Raycaster(), down = new THREE.Vector3(0, -1, 0);
+function groundAt(p, lift = 0.55) {
+  ray.set(new THREE.Vector3(p.x, p.y + lift, p.z), down);
+  ray.far = 60;
+  return ray.intersectObjects(mall.walkables, false)[0]?.point.y ?? 0;
+}
+
+/* circle-vs-AABB push-out */
+function collide(p, radius = 0.28) {
+  for (const b of mall.colliders) {
+    if (b.isEmpty() || b.max.y < p.y + 0.35 || b.min.y > p.y + 1.7) continue;
+    const cx = THREE.MathUtils.clamp(p.x, b.min.x, b.max.x), cz = THREE.MathUtils.clamp(p.z, b.min.z, b.max.z);
+    const dx = p.x - cx, dz = p.z - cz, d2 = dx * dx + dz * dz;
+    if (d2 >= radius * radius) continue;
+    if (d2 > 1e-8) {
+      const push = (radius - Math.sqrt(d2)) / Math.sqrt(d2);
+      p.x += dx * push; p.z += dz * push;
+    } else {                                           // centre inside: exit nearest face
+      const exits = [[b.min.x - radius - p.x, 'x'], [b.max.x + radius - p.x, 'x'],
+                     [b.min.z - radius - p.z, 'z'], [b.max.z + radius - p.z, 'z']];
+      exits.sort((a, c) => Math.abs(a[0]) - Math.abs(c[0]));
+      p[exits[0][1]] += exits[0][0];
+    }
+  }
+}
+
+function lookedAtPickable() {
+  ray.setFromCamera(new THREE.Vector2(), camera);
+  ray.far = 2.8;
+  const hit = ray.intersectObject(mall.group, true).find(h => h.object.material.visible !== false);
+  for (let o = hit?.object; o; o = o.parent) if (o.userData.pickable) return o;
+  return null;
+}
+function release(speed) {
+  if (!held) return;
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  mall.group.attach(held);
+  held.rotation.set(0, held.rotation.y, 0);
+  flying.push({ o: held, v: dir.multiplyScalar(speed) });
+  held = null;
+}
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyE') mall.interact(camera);
+  if (e.code === 'KeyF') {
+    if (held) release(0.5);
+    else if ((held = lookedAtPickable())) {
+      const i = flying.findIndex(f => f.o === held);
+      if (i >= 0) flying.splice(i, 1);
+      camera.add(held);
+      held.position.set(0.35, -0.55, -1.1);
+      held.rotation.set(0, 0, 0);
+    }
+  }
+  if (e.code === 'KeyR') referenceView();
+  if (e.code === 'KeyV') fly = !fly;
+  if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+    slider.value = (+slider.value + (e.code === 'BracketRight' ? 1 : 23)) % 24;
+    setTime(+slider.value);
+  }
+});
+addEventListener('keyup', e => (keys[e.code] = false));
+addEventListener('mousedown', () => { if (controls.isLocked) release(9); });
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+scene.add(camera);
+
+const timer = new THREE.Clock(), fwd = new THREE.Vector3(), right = new THREE.Vector3(), move = new THREE.Vector3();
+let tipTimer = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(timer.getDelta(), 0.05);
+  camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+  right.crossVectors(fwd, camera.up);
+  move.set(0, 0, 0)
+    .addScaledVector(fwd, (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0))
+    .addScaledVector(right, (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0));
+  if (move.lengthSq()) move.normalize().multiplyScalar((keys.ShiftLeft ? 6.5 : 3.2) * dt * (fly ? 4 : 1));
+
+  if (fly) {
+    feet.add(move);
+    feet.y += ((keys.Space ? 1 : 0) - (keys.KeyC ? 1 : 0)) * 10 * dt;
+    camera.position.copy(feet);
+  } else {
+    feet.add(move);
+    collide(feet); collide(feet);
+    const g = groundAt(feet);
+    if (feet.y > g + 0.3) { vy -= 15 * dt; feet.y = Math.max(g, feet.y + vy * dt); }
+    else { vy = 0; feet.y = g; }
+    camera.position.set(feet.x, feet.y + 1.65, feet.z);
+  }
+
+  /* simple thrown-prop physics */
+  for (let i = flying.length - 1; i >= 0; i--) {
+    const f = flying[i], p = f.o.position, old = p.clone();
+    f.v.y -= 9.8 * dt;
+    p.addScaledVector(f.v, dt);
+    const probe = p.clone().setY(p.y + 0.1);
+    if (mall.colliders.some(b => !b.isEmpty() && b.containsPoint(probe))) {
+      p.copy(old); f.v.x *= -0.25; f.v.z *= -0.25;
+    }
+    const g = groundAt(old, 0.3);
+    if (p.y <= g) { p.y = g; flying.splice(i, 1); }
+  }
+
+  mall.update(dt, camera);
+  tipTimer -= dt;
+  if (tipTimer <= 0) {
+    tipTimer = 0.2;
+    const door = mall.getLookedAtDoor(camera);
+    document.getElementById('tip').textContent = door
+      ? `[E] ${door.userData.open ? 'Close' : 'Open'}: ${door.userData.label}`
+      : (!held && lookedAtPickable() ? '[F] Pick up' : '');
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

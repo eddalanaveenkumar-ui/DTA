@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body{margin:0;overflow:hidden;font-family:system-ui;color:#fff}
+  #hud{position:fixed;left:12px;top:12px;background:#000a;padding:10px 14px;border-radius:8px;font-size:13px}
+  #dot{position:fixed;left:50%;top:50%;width:5px;height:5px;margin:-2px;background:#fff;border-radius:3px}
+  #tip{position:fixed;left:50%;top:56%;transform:translateX(-50%);text-shadow:0 1px 4px #000}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.164.1/build/three.module.js",
+"three/addons/":"https://unpkg.com/three@0.164.1/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="hud">Click to walk · WASD · Shift run · Space jump · <b>E</b> door · <b>F</b> pick/drop · <b>Click</b> throw<br>
+Time <input id="tod" type="range" min="0" max="24" step="0.1" value="14"></div>
+<div id="dot"></div><div id="tip"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './createBuilding.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.fog = new THREE.Fog(0xffffff, 60, 220);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(68, innerWidth / innerHeight, 0.06, 600);
+scene.add(camera);
+const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x5a4a32, 1);
+const sun = new THREE.DirectionalLight(0xfff0d8, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -22, right: 22, top: 22, bottom: -22, far: 120 });
+sun.shadow.bias = -0.0003; sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const house = createBuilding(scene);
+
+const meadow = new THREE.Mesh(new THREE.PlaneGeometry(600, 600),
+  new THREE.MeshStandardMaterial({ color: '#53672f', roughness: 1 }));
+meadow.rotation.x = -Math.PI / 2; meadow.position.y = -0.12; meadow.receiveShadow = true;
+scene.add(meadow);
+
+const slider = document.getElementById('tod');
+function applyTime() {
+  const h = +slider.value, a = (h - 6) / 12 * Math.PI;
+  const day = THREE.MathUtils.clamp(Math.sin(a) * 2.5, 0, 1);
+  sun.position.set(Math.cos(a) * 30, Math.max(Math.sin(a), 0.05) * 36, 24);
+  sun.intensity = 3 * day;
+  hemi.intensity = 0.12 + 0.8 * day;
+  scene.environmentIntensity = 0.06 + 0.4 * day;
+  scene.background.set('#070b16').lerp(new THREE.Color('#b4cde6'), day);
+  scene.fog.color.copy(scene.background);
+  house.setTimeOfDay(h);
+}
+slider.oninput = applyTime; applyTime();
+
+/* first-person controller */
+const controls = new PointerLockControls(camera, document.body);
+const keys = {}, feet = house.spawn.clone(), EYE = 1.62, RAD = 0.27;
+camera.position.set(feet.x, EYE, feet.z);
+camera.lookAt(house.lookTarget);
+const down = new THREE.Raycaster(), DOWN = new THREE.Vector3(0, -1, 0);
+let vy = 0, grounded = true, held = null;
+const flying = new Map();
+
+const blocked = (x, z, y) => house.colliders.some(b => !b.isEmpty() &&
+  x + RAD > b.min.x && x - RAD < b.max.x && z + RAD > b.min.z && z - RAD < b.max.z &&
+  y + 1.7 > b.min.y && y + 0.4 < b.max.y);
+
+function floorBelow(p, lift) {
+  down.set(new THREE.Vector3(p.x, p.y + lift, p.z), DOWN);
+  const hit = down.intersectObjects(house.walkables, false)[0];
+  return hit ? hit.point.y : 0;
+}
+
+renderer.domElement.addEventListener('click', () => {
+  if (!controls.isLocked) return controls.lock();
+  if (held) {
+    const v = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(8);
+    v.y += 2; scene.attach(held); flying.set(held, v); held = null;
+  }
+});
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyE') house.interact(camera);
+  if (e.code === 'KeyF') {
+    if (held) { scene.attach(held); flying.set(held, new THREE.Vector3()); held = null; return; }
+    const ray = new THREE.Raycaster(); ray.far = 2.8; ray.setFromCamera(new THREE.Vector2(), camera);
+    let o = ray.intersectObjects(house.pickables, true)[0]?.object;
+    while (o && !o.userData.pickable) o = o.parent;
+    if (o) { held = o; flying.delete(o); camera.add(o); o.position.set(0.35, -0.6, -1); o.rotation.set(0, 0, 0); }
+  }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clock = new THREE.Clock(), tip = document.getElementById('tip');
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  house.update(dt);
+  if (controls.isLocked) {
+    const f = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    const r = new THREE.Vector3(-f.z, 0, f.x);
+    const move = f.multiplyScalar(!!keys.KeyW - !!keys.KeyS).add(r.multiplyScalar(!!keys.KeyD - !!keys.KeyA));
+    move.normalize().multiplyScalar((keys.ShiftLeft ? 5.5 : 2.8) * dt);
+    if (!blocked(feet.x + move.x, feet.z, feet.y)) feet.x += move.x;
+    if (!blocked(feet.x, feet.z + move.z, feet.y)) feet.z += move.z;
+    if (keys.Space && grounded) { vy = 4; grounded = false; }
+  }
+  vy -= 12 * dt;
+  let y = feet.y + vy * dt;
+  const ground = floorBelow(feet, 0.45);
+  if (y <= ground || (grounded && vy <= 0 && feet.y - ground < 0.3)) { y = ground; vy = 0; grounded = true; }
+  else grounded = false;
+  feet.y = y;
+  camera.position.set(feet.x, feet.y + EYE, feet.z);
+
+  for (const [o, v] of flying) {
+    v.y -= 9.8 * dt;
+    const next = new THREE.Vector3(o.position.x + v.x * dt, o.position.y + 0.1, o.position.z + v.z * dt);
+    if (house.colliders.some(b => !b.isEmpty() && b.containsPoint(next))) { v.x *= -0.3; v.z *= -0.3; }
+    else { o.position.x = next.x; o.position.z = next.z; }
+    const g = floorBelow(o.position, 0.3);
+    o.position.y += v.y * dt;
+    if (o.position.y <= g) { o.position.y = g; flying.delete(o); }
+  }
+  tip.textContent = house.getTargetDoor(camera) ? 'Press E to open / close' : '';
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

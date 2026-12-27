@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Forest Lodge Preview</title>
+<style>
+  body { margin:0; overflow:hidden; font:13px system-ui; color:#fff; }
+  #ui { position:fixed; top:10px; left:10px; background:#000a; padding:10px 14px; border-radius:8px; }
+  #dot { position:fixed; top:50%; left:50%; width:4px; height:4px; margin:-2px; background:#fff; border-radius:50%; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <b id="status">Baking textures…</b><br>
+  Click: mouse look · WASD · Shift run · Space jump<br>
+  <b>E</b> door · <b>F</b> grab/drop · <b>Click</b> throw · <b>V</b> overview<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="15"> <span id="clock"></span>
+</div>
+<div id="dot"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { createLodge } from './createLodge.js';
+import { createMaterials } from './textures.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.fog = new THREE.Fog(0xffffff, 45, 140);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.08, 500);
+
+const hemi = new THREE.HemisphereLight(0xcfe3ff, 0x5a4a30, 1);
+const sun = new THREE.DirectionalLight(0xfff0d8, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30, far: 150 });
+sun.shadow.bias = -0.0003; sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const groundGeo = new THREE.PlaneGeometry(300, 300);
+const uv = groundGeo.attributes.uv;
+for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 300, uv.getY(i) * 300);
+groundGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(uv.count * 3).fill(1), 3));
+const ground = new THREE.Mesh(groundGeo, createMaterials().grass);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const lodge = createLodge(scene);
+const floors = [ground, ...lodge.walkables];
+document.getElementById('status').textContent = 'Forest Lodge';
+
+// ---- time of day ----
+const slider = document.getElementById('tod');
+function applyTime() {
+  const h = +slider.value, el = Math.sin((h - 6) / 12 * Math.PI);
+  const day = THREE.MathUtils.smoothstep(el, -0.15, 0.35);
+  scene.background.setHex(0x0a1020).lerp(new THREE.Color(0xa9c6dc), day);
+  scene.fog.color.copy(scene.background);
+  sun.position.set(Math.cos((h - 6) / 12 * Math.PI) * 40, Math.max(el, 0.1) * 45, 30);
+  sun.intensity = 3.2 * day;
+  hemi.intensity = 0.15 + 1.0 * day;
+  lodge.setTimeOfDay(h);
+  document.getElementById('clock').textContent =
+    `${String(Math.floor(h)).padStart(2, '0')}:${String(Math.floor(h % 1 * 60)).padStart(2, '0')}`;
+}
+slider.addEventListener('input', applyTime); applyTime();
+
+// ---- first-person controller ----
+const controls = new PointerLockControls(camera, document.body);
+const feet = new THREE.Vector3(0, 0, 14);
+const EYE = 1.65, RADIUS = 0.3, STEP = 0.45;
+let vy = 0, overview = false, held = null;
+const flying = new Map();
+const keys = {};
+camera.position.set(0, EYE, 14);
+
+const ray = new THREE.Raycaster(), down = new THREE.Vector3(0, -1, 0);
+const centre = new THREE.Vector2();
+function groundAt(x, y, z) {
+  ray.set(new THREE.Vector3(x, y, z), down); ray.far = 50;
+  const hit = ray.intersectObjects(floors, false)[0];
+  return hit ? hit.point.y : 0;
+}
+function blocked(x, y, z) {
+  return lodge.colliders.some(b => !b.isEmpty()
+    && b.max.y > y + STEP && b.min.y < y + 1.7
+    && Math.hypot(x - THREE.MathUtils.clamp(x, b.min.x, b.max.x),
+                  z - THREE.MathUtils.clamp(z, b.min.z, b.max.z)) < RADIUS);
+}
+function aim(far) { ray.setFromCamera(centre, camera); ray.far = far; return ray; }
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyE') lodge.interact(aim(3));
+  if (e.code === 'KeyV') overview = !overview;
+  if (e.code === 'KeyF') {
+    if (held) release(0);
+    else {
+      const hit = aim(2.8).intersectObject(lodge.group, true).find(h => h.object.visible);
+      const obj = hit?.object.userData.pickRoot;
+      if (obj) { held = obj; flying.delete(obj); }
+    }
+  }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('mousedown', e => {
+  if (e.target.id === 'tod' || overview) return;
+  if (!controls.isLocked) controls.lock();
+  else if (held) release(9);
+});
+function release(speed) {
+  const v = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(speed);
+  flying.set(held, v); held = null;
+}
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clock = new THREE.Clock();
+let orbit = 0.5;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  lodge.update(dt);
+
+  if (overview) {                       // matches the reference camera angle
+    orbit += dt * 0.08;
+    camera.position.set(Math.sin(orbit) * 27, 19, Math.cos(orbit) * 27);
+    camera.lookAt(0, 3, 0);
+  } else {
+    if (camera.position.y > 12) { camera.position.set(feet.x, feet.y + EYE, feet.z); camera.lookAt(0, 3, 0); }
+    const f = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    const r = new THREE.Vector3(-f.z, 0, f.x);
+    const move = new THREE.Vector3()
+      .addScaledVector(f, (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0))
+      .addScaledVector(r, (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0));
+    if (move.lengthSq()) move.normalize().multiplyScalar((keys.ShiftLeft ? 5.5 : 2.8) * dt);
+    if (!blocked(feet.x + move.x, feet.y, feet.z)) feet.x += move.x;
+    if (!blocked(feet.x, feet.y, feet.z + move.z)) feet.z += move.z;
+
+    const g = groundAt(feet.x, feet.y + STEP, feet.z);
+    if (keys.Space && feet.y - g < 0.03) vy = 4.2;
+    vy -= 12 * dt; feet.y += vy * dt;
+    if (feet.y <= g || (vy <= 0 && feet.y - g < 0.25)) { feet.y = g; vy = 0; }
+    camera.position.set(feet.x, feet.y + EYE, feet.z);
+  }
+
+  // carried / thrown props (world <-> lodge-local conversion)
+  if (held) {
+    const p = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(1.3).add(camera.position);
+    p.y -= 0.35;
+    held.position.copy(lodge.group.worldToLocal(p));
+  }
+  for (const [obj, v] of flying) {
+    const p = obj.getWorldPosition(new THREE.Vector3());
+    v.y -= 9.8 * dt;
+    const nx = p.x + v.x * dt, nz = p.z + v.z * dt;
+    if (lodge.colliders.some(b => b.containsPoint(new THREE.Vector3(nx, p.y + 0.1, nz)))) v.x = v.z = 0;
+    else { p.x = nx; p.z = nz; }
+    const g = groundAt(p.x, p.y + 0.2, p.z);
+    p.y += v.y * dt;
+    if (p.y <= g) { p.y = g; flying.delete(obj); }
+    obj.position.copy(lodge.group.worldToLocal(p));
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

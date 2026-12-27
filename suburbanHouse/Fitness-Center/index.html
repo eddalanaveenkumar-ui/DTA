@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fitness Center Preview</title>
+<style>
+  body{margin:0;overflow:hidden;font:13px sans-serif;color:#fff}
+  #ui{position:fixed;top:10px;left:10px;background:#000a;padding:10px;border-radius:6px}
+  #x{position:fixed;top:50%;left:50%;width:4px;height:4px;margin:-2px;background:#fff}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  Click scene to walk · WASD · Shift run · <b>E</b> door · <b>F</b> pick/drop · Click throw · Esc release<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="14">
+</div>
+<div id="x"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './fitnessCenter.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 1000);
+camera.position.set(-24, 14, 38);          // matches the reference viewpoint
+camera.lookAt(0, 3, 2);
+
+const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x55503f, 1);
+const sun = new THREE.DirectionalLight(0xfff1dc, 2.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -40, right: 40, top: 40, bottom: -40, far: 150 });
+sun.shadow.bias = -0.0003; sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(300, 300),
+  new THREE.MeshStandardMaterial({ color: 0x55713c, roughness: 1 }));
+ground.rotation.x = -Math.PI / 2; ground.position.y = -0.02; ground.receiveShadow = true;
+scene.add(ground);
+
+const building = createBuilding(scene, {});
+
+const slider = document.getElementById('tod');
+function applyTime() {
+  const h = +slider.value, a = (h - 6) / 12 * Math.PI, d = Math.max(0, Math.sin(a));
+  sun.position.set(Math.cos(a) * -50, Math.max(d * 60, 2), 35);
+  sun.intensity = d * 2.6;
+  hemi.intensity = 0.15 + d * 0.9;
+  scene.background.set(0x0a1022).lerp(new THREE.Color(0xa9cdea), Math.min(1, d * 1.8));
+  renderer.toneMappingExposure = 0.85;
+  // r160 has no scene.environmentIntensity, so scale per material
+  scene.traverse(o => [o.material].flat().forEach(m => {
+    if (m?.isMeshStandardMaterial) m.envMapIntensity = 0.1 + d * 0.6;
+  }));
+  building.setTimeOfDay(h);
+}
+slider.oninput = applyTime; applyTime();
+
+/* ---- walk controller ---- */
+const controls = new PointerLockControls(camera, renderer.domElement);
+const keys = {}, feet = building.spawnPoint();
+let walking = false, vy = 0, held = null;
+const thrown = new Map();
+const ray = new THREE.Raycaster(), down = new THREE.Vector3(0, -1, 0);
+const body = new THREE.Box3();
+
+function floorBelow(p, lift) {
+  ray.set(new THREE.Vector3(p.x, p.y + lift, p.z), down); ray.far = 50;
+  return ray.intersectObjects(building.walkables, false)[0]?.point.y ?? 0;
+}
+function blocked(p) {
+  body.min.set(p.x - 0.28, p.y + 0.4, p.z - 0.28);
+  body.max.set(p.x + 0.28, p.y + 1.75, p.z + 0.28);
+  return building.colliders.some(c => c.intersectsBox(body));
+}
+
+renderer.domElement.addEventListener('mousedown', () => {
+  if (!controls.isLocked) {
+    controls.lock();
+    if (!walking) { walking = true; camera.position.copy(feet).y += 1.65; camera.lookAt(feet.x, 1.8, 0); }
+  } else if (held) {
+    thrown.set(held, camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(9));
+    held = null;
+  }
+});
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat || !controls.isLocked) return;
+  if (e.code === 'KeyE') building.interact(camera);
+  if (e.code === 'KeyF') {
+    if (held) { thrown.set(held, new THREE.Vector3()); held = null; return; }
+    ray.setFromCamera(new THREE.Vector2(), camera); ray.far = 3;
+    held = ray.intersectObjects(building.pickables, false)[0]?.object ?? null;
+    if (held) thrown.delete(held);
+  }
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  building.update(dt);
+
+  if (walking) {
+    const fwd = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    const side = new THREE.Vector3(-fwd.z, 0, fwd.x);
+    const move = new THREE.Vector3()
+      .addScaledVector(fwd, (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0))
+      .addScaledVector(side, (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0));
+    if (move.lengthSq()) move.normalize().multiplyScalar((keys.ShiftLeft ? 6 : 3) * dt);
+    for (const axis of ['x', 'z']) {
+      const next = feet.clone(); next[axis] += move[axis];
+      if (!blocked(next)) feet.copy(next);
+    }
+    const y = floorBelow(feet, 0.45);
+    if (y >= feet.y - 0.3) { feet.y = y; vy = 0; }
+    else { vy -= 9.8 * dt; feet.y = Math.max(y, feet.y + vy * dt); }
+    camera.position.set(feet.x, feet.y + 1.65, feet.z);
+  }
+
+  if (held) {
+    held.position.copy(camera.position)
+      .addScaledVector(camera.getWorldDirection(new THREE.Vector3()), 1.2);
+  }
+  for (const [obj, v] of thrown) {
+    v.y -= 9.8 * dt;
+    const next = obj.position.clone().addScaledVector(v, dt);
+    if (building.colliders.some(c => c.containsPoint(next))) { v.x *= -0.3; v.z *= -0.3; }
+    else obj.position.copy(next);
+    const rest = floorBelow(obj.position, 0.3) + obj.userData.halfHeight;
+    if (obj.position.y <= rest && v.y < 0) { obj.position.y = rest; thrown.delete(obj); }
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bowling &amp; Arcade Preview</title>
+<style>
+  body{margin:0;overflow:hidden;font:13px system-ui;color:#fff;background:#000}
+  #hud{position:fixed;top:10px;left:10px;background:#000a;padding:10px 14px;border-radius:8px;line-height:1.6}
+  #dot{position:fixed;left:50%;top:50%;width:5px;height:5px;margin:-3px;border-radius:50%;background:#fff}
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="hud">
+  <b>Click</b> to look · <b>WASD</b> move · <b>Shift</b> run · <b>Space</b> jump<br>
+  <b>E</b> door · <b>F</b> pick up / drop · <b>Click</b> throw · <b>V</b> fly (Space / C)<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="17.8"> <span id="clock"></span>
+</div>
+<div id="dot"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { createBuilding } from './createBuilding.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.08, 2000);
+
+const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x5b5348, 1);
+const sun = new THREE.DirectionalLight(0xffffff, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, far: 180 });
+sun.shadow.bias = -0.0003;
+sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const building = createBuilding(scene);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.4, 0.45, 0.85);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+const slider = document.getElementById('tod');
+function applyTime() {
+  const h = +slider.value;
+  const night = building.setTimeOfDay(h);
+  const a = (h - 6) / 12 * Math.PI;
+  sun.position.set(Math.cos(a) * 60, Math.max(Math.sin(a) * 70, 5), 40);
+  sun.intensity = 3 * (1 - night);
+  hemi.intensity = THREE.MathUtils.lerp(0.9, 0.18, night);
+  scene.environmentIntensity = THREE.MathUtils.lerp(0.55, 0.1, night);
+  scene.background.set(0x9fc5ea).lerp(new THREE.Color(0x0a0d1f), night);
+  bloom.strength = 0.12 + night * 0.45;
+  document.getElementById('clock').textContent =
+    `${String(h | 0).padStart(2, '0')}:${String((h % 1) * 60 | 0).padStart(2, '0')}`;
+}
+slider.oninput = applyTime;
+applyTime();
+
+/* ---------- player ---------- */
+const controls = new PointerLockControls(camera, renderer.domElement);
+const feet = building.spawnPoint.clone();
+camera.position.set(feet.x, feet.y + 1.65, feet.z);
+camera.lookAt(-3, 4, 0);
+
+const keys = {};
+let vy = 0, fly = false, held = null;
+const ray = new THREE.Raycaster(), down = new THREE.Raycaster();
+const center = new THREE.Vector2(), body = new THREE.Box3();
+const falling = new Map();   // thrown props -> velocity
+
+function blocked(x, y, z, r = 0.28, lo = 0.4, hi = 1.75) {
+  body.min.set(x - r, y + lo, z - r);
+  body.max.set(x + r, y + hi, z + r);
+  return building.colliders.some(c => c.intersectsBox(body));
+}
+function groundAt(x, y, z) {
+  down.set(new THREE.Vector3(x, y, z), new THREE.Vector3(0, -1, 0));
+  return down.intersectObjects(building.walkables, false)[0]?.point.y ?? 0;
+}
+const aim = () => { ray.setFromCamera(center, camera); return ray; };
+
+function pickOrDrop() {
+  if (held) { falling.set(held, new THREE.Vector3()); held = null; return; }
+  const hit = aim().intersectObject(building.group, true)[0];
+  if (!hit || hit.distance > 3) return;
+  for (let o = hit.object; o; o = o.parent) {
+    if (o.userData.pickable) { held = o; falling.delete(o); scene.attach(o); return; }
+  }
+}
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyE') building.interact(aim());
+  if (e.code === 'KeyF') pickOrDrop();
+  if (e.code === 'KeyV') { fly = !fly; vy = 0; }
+  if (e.code === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+renderer.domElement.addEventListener('mousedown', () => {
+  if (!controls.isLocked) { controls.lock(); return; }
+  if (held) {
+    falling.set(held, camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(10));
+    held = null;
+  }
+});
+
+function movePlayer(dt) {
+  const fwd = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+  const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+  const move = new THREE.Vector3()
+    .addScaledVector(fwd, (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0))
+    .addScaledVector(right, (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0));
+  if (move.lengthSq()) move.normalize().multiplyScalar((keys.ShiftLeft ? 7.5 : 3.8) * dt);
+
+  if (fly) {
+    feet.add(move);
+    feet.y += ((keys.Space ? 1 : 0) - (keys.KeyC ? 1 : 0)) * 7 * dt;
+  } else {
+    if (!blocked(feet.x + move.x, feet.y, feet.z)) feet.x += move.x;
+    if (!blocked(feet.x, feet.y, feet.z + move.z)) feet.z += move.z;
+    const g = groundAt(feet.x, feet.y + 0.55, feet.z);
+    if (keys.Space && feet.y - g < 0.02) vy = 4.2;
+    vy -= 12 * dt;
+    feet.y += vy * dt;
+    if (feet.y <= g) { feet.y = g; vy = 0; }
+  }
+  camera.position.set(feet.x, feet.y + 1.65, feet.z);
+}
+
+function moveProps(dt) {
+  if (held) {
+    const target = camera.localToWorld(new THREE.Vector3(0.25, -0.35, -1.1));
+    held.position.lerp(target, 1 - Math.exp(-20 * dt));
+  }
+  for (const [obj, v] of falling) {
+    v.y -= 9.8 * dt;
+    const p = obj.position;
+    for (const axis of ['x', 'z']) {
+      const next = p[axis] + v[axis] * dt;
+      const x = axis === 'x' ? next : p.x, z = axis === 'z' ? next : p.z;
+      if (blocked(x, p.y, z, 0.1, 0.05, 0.25)) v[axis] *= -0.35; else p[axis] = next;
+    }
+    const g = groundAt(p.x, p.y + 0.3, p.z);
+    p.y += v.y * dt;
+    if (p.y <= g) {
+      p.y = g;
+      v.y = Math.abs(v.y) > 1.5 ? -v.y * 0.3 : 0;
+      v.x *= 0.85; v.z *= 0.85;
+      if (v.length() < 0.15) falling.delete(obj);
+    }
+  }
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  movePlayer(dt);
+  camera.updateMatrixWorld();
+  moveProps(dt);
+  building.update(dt);
+  composer.render();
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

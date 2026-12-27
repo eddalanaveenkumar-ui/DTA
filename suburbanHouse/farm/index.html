@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><title>Farmstead Preview</title>
+<style>
+  body{margin:0;overflow:hidden;font:13px system-ui}
+  #hud{position:fixed;top:10px;left:10px;background:#000a;color:#fff;padding:10px 14px;border-radius:8px}
+  #dot{position:fixed;top:50%;left:50%;width:5px;height:5px;margin:-3px;border-radius:50%;background:#fff}
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="hud">
+  Click to walk · WASD · Shift run · Space jump · <b>E</b> door · <b>F</b> pick up / throw · <b>V</b> aerial view<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="13">
+</div>
+<div id="dot"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './farmstead.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.08, 1000);
+
+const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x6b5a3e, 1);
+const sun = new THREE.DirectionalLight(0xfff0d8, 2.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, far: 160 });
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.04;
+scene.add(hemi, sun);
+
+const farm = createBuilding(scene);
+
+const slider = document.getElementById('tod');
+function setTime(h) {
+  farm.setTimeOfDay(h);
+  const a = (h - 6) / 12 * Math.PI, day = THREE.MathUtils.clamp(Math.sin(a) * 2.5, 0, 1);
+  sun.position.set(Math.cos(a) * 60, Math.max(8, Math.sin(a) * 60), 35);
+  sun.intensity = 2.6 * day;
+  hemi.intensity = 0.12 + 0.75 * day;
+  scene.background.set(0x0a1020).lerp(new THREE.Color(0xaacbea), day);
+}
+slider.oninput = () => setTime(+slider.value);
+setTime(13);
+
+// ---------- walk controller ----------
+const controls = new PointerLockControls(camera, document.body);
+const feet = new THREE.Vector3(1, 0, 24);
+let vy = 0, grounded = true, aerial = true, held = null;
+const flying = [], keys = {};
+const ray = new THREE.Raycaster(), down = new THREE.Vector3(0, -1, 0), playerBox = new THREE.Box3();
+
+function aerialView() { camera.position.set(-6, 34, 48); camera.lookAt(0, 0, -2); }
+aerialView();
+renderer.domElement.addEventListener('click', () => { aerial = false; camera.position.set(feet.x, feet.y + 1.65, feet.z); controls.lock(); });
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyV') { aerial = true; controls.unlock(); aerialView(); }
+  if (e.code === 'KeyE') farm.interact(camera);
+  if (e.code === 'KeyF') pickOrThrow();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+
+function pickOrThrow() {
+  if (held) {
+    const v = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(7);
+    flying.push({ o: held, v });
+    held = null;
+    return;
+  }
+  ray.setFromCamera(new THREE.Vector2(), camera); ray.far = 2.8;
+  const hit = ray.intersectObjects(farm.pickables)[0];
+  if (hit) {
+    held = hit.object;
+    const i = flying.findIndex(f => f.o === held);
+    if (i >= 0) flying.splice(i, 1);
+  }
+}
+
+function blocked(p) {
+  playerBox.min.set(p.x - 0.28, p.y + 0.35, p.z - 0.28);
+  playerBox.max.set(p.x + 0.28, p.y + 1.75, p.z + 0.28);
+  return farm.colliders.some(b => b.intersectsBox(playerBox));
+}
+function floorAt(x, y, z) {
+  ray.set(new THREE.Vector3(x, y + 0.5, z), down); ray.far = 30;
+  const hit = ray.intersectObjects(farm.walkables, false)[0];
+  return Math.max(0, hit ? hit.point.y : 0);
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  farm.update(dt);
+
+  if (!aerial) {
+    const f = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    const r = new THREE.Vector3(-f.z, 0, f.x);
+    const move = f.multiplyScalar((keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0))
+      .addScaledVector(r, (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0));
+    if (move.lengthSq()) move.normalize().multiplyScalar((keys.ShiftLeft ? 6 : 3) * dt);
+    for (const axis of ['x', 'z']) {
+      feet[axis] += move[axis];
+      if (blocked(feet)) feet[axis] -= move[axis];
+    }
+    const ground = floorAt(feet.x, feet.y, feet.z);
+    if (grounded && keys.Space) { vy = 4.2; grounded = false; }
+    vy -= 12 * dt;
+    feet.y += vy * dt;
+    if (feet.y <= ground || (grounded && feet.y - ground < 0.3)) { feet.y = ground; vy = 0; grounded = true; }
+    else grounded = false;
+    camera.position.set(feet.x, feet.y + 1.65, feet.z);
+  }
+
+  if (held) {
+    held.position.copy(camera.position).add(new THREE.Vector3(0.25, -0.55, -1.1).applyQuaternion(camera.quaternion));
+  }
+  for (let i = flying.length - 1; i >= 0; i--) {
+    const { o, v } = flying[i];
+    v.y -= 12 * dt;
+    const before = o.position.clone();
+    o.position.addScaledVector(v, dt);
+    if (farm.colliders.some(b => b.containsPoint(o.position))) { o.position.copy(before); v.x *= -0.3; v.z *= -0.3; }
+    const g = floorAt(o.position.x, before.y, o.position.z);
+    if (o.position.y <= g && v.y < 0) { o.position.y = g; flying.splice(i, 1); }
+  }
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

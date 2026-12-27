@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Forest Fire Station Preview</title>
+<style>
+  body{margin:0;overflow:hidden;font:13px system-ui;color:#fff}
+  #ui{position:fixed;left:10px;top:10px;background:#000a;padding:10px;border-radius:6px}
+  #dot{position:fixed;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:2px}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  Click to walk · WASD · Shift run · <b>E</b> door · <b>F</b> pick up/drop · Click throw · Esc release<br>
+  Time <input id="tod" type="range" min="0" max="24" step="0.1" value="15"> <span id="lbl"></span>
+</div>
+<div id="dot"></div>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createBuilding } from './fireStation.js';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color();
+scene.fog = new THREE.Fog(0xffffff, 50, 160);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 500);
+camera.position.set(6, 1.7, 25);
+camera.lookAt(-2, 3, 0);
+
+const hemi = new THREE.HemisphereLight(0xbcd7ff, 0x6b5638, 0.8);
+const sun = new THREE.DirectionalLight(0xfff0d6, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -32, right: 32, top: 32, bottom: -32, far: 120 });
+sun.shadow.bias = -0.0003; sun.shadow.normalBias = 0.03;
+scene.add(hemi, sun);
+
+const terrain = new THREE.Mesh(new THREE.PlaneGeometry(600, 600),
+  new THREE.MeshStandardMaterial({ color: 0x68693c, roughness: 1 }));
+terrain.rotation.x = -Math.PI / 2; terrain.receiveShadow = true; scene.add(terrain);
+
+const station = createBuilding(scene);
+station.detachPickables();
+
+/* time of day */
+const slider = document.getElementById('tod');
+const daySky = new THREE.Color(0xa9c9e8), nightSky = new THREE.Color(0x070b16);
+function applyTime() {
+  const h = +slider.value, ang = (h - 6) / 12 * Math.PI, up = Math.max(0, Math.sin(ang));
+  sun.position.set(Math.cos(ang) * 40, Math.max(up, 0.05) * 45, 25);
+  sun.intensity = 3.2 * Math.min(1, up * 2.5);
+  hemi.intensity = 0.08 + up * 0.8;
+  const k = Math.min(1, up * 2);
+  scene.background.copy(nightSky).lerp(daySky, k);
+  scene.fog.color.copy(scene.background);
+  renderer.toneMappingExposure = 0.45 + 0.45 * k;
+  station.setTimeOfDay(h);
+  document.getElementById('lbl').textContent = h.toFixed(1) + 'h';
+}
+slider.oninput = applyTime; applyTime();
+
+/* minimal player + carry system */
+const controls = new PointerLockControls(camera, document.body);
+const keys = {};
+let feet = 0, vy = 0, held = null;
+const flying = [];
+const ray = new THREE.Raycaster(), down = new THREE.Vector3(0, -1, 0), centre = new THREE.Vector2();
+const body = new THREE.Box3();
+
+function groundAt(x, y, z) {
+  ray.set(new THREE.Vector3(x, y, z), down); ray.far = 100;
+  const h = ray.intersectObjects(station.walkables, false)[0];
+  return h ? Math.max(0, h.point.y) : 0;
+}
+function blocked(x, z) {
+  body.min.set(x - 0.26, feet + 0.4, z - 0.26);
+  body.max.set(x + 0.26, feet + 1.7, z + 0.26);
+  return station.colliders.some(c => c.intersectsBox(body));
+}
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.repeat) return;
+  if (e.code === 'KeyE') station.interact(camera);
+  if (e.code === 'KeyF') {
+    if (held) return release(0);
+    ray.setFromCamera(centre, camera); ray.far = 3;
+    let o = ray.intersectObjects(station.pickables, true)[0]?.object;
+    while (o && !o.userData.pickable) o = o.parent;
+    if (o) { held = o; const i = flying.findIndex(f => f.o === o); if (i >= 0) flying.splice(i, 1); }
+  }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('mousedown', e => {
+  if (!controls.isLocked) { if (e.target === renderer.domElement) controls.lock(); }
+  else if (held) release(9);
+});
+function release(speed) {
+  const v = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(speed);
+  flying.push({ o: held, v }); held = null;
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  station.update(dt);
+  if (controls.isLocked) {
+    const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+    const dir = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+    const speed = (keys.ShiftLeft ? 5.5 : 2.8) * dt / (Math.hypot(f, r) || 1);
+    const dx = (dir.x * f - dir.z * r) * speed, dz = (dir.z * f + dir.x * r) * speed;
+    const p = camera.position;
+    if (!blocked(p.x + dx, p.z)) p.x += dx;
+    if (!blocked(p.x, p.z + dz)) p.z += dz;
+    const g = groundAt(p.x, feet + 0.55, p.z);
+    if (g >= feet - 0.3 && vy <= 0) { feet = g; vy = 0; }
+    else { vy -= 9.8 * dt; feet = Math.max(g, feet + vy * dt); if (feet === g) vy = 0; }
+    p.y = feet + 1.7;
+  }
+  if (held) {
+    const d = camera.getWorldDirection(new THREE.Vector3());
+    held.position.copy(camera.position).addScaledVector(d, 1.3);
+    held.position.y -= 0.45;
+  }
+  for (let i = flying.length - 1; i >= 0; i--) {
+    const { o, v } = flying[i];
+    v.y -= 9.8 * dt;
+    const n = o.position.clone().addScaledVector(v, dt);
+    const probe = n.clone(); probe.y += 0.15;
+    if (station.colliders.some(c => c.containsPoint(probe))) { v.x *= -0.2; v.z *= -0.2; n.x = o.position.x; n.z = o.position.z; }
+    const g = groundAt(n.x, Math.max(o.position.y, n.y) + 0.2, n.z);
+    if (n.y <= g && v.y < 0) { n.y = g; flying.splice(i, 1); }
+    o.position.copy(n);
+  }
+  renderer.render(scene, camera);
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
